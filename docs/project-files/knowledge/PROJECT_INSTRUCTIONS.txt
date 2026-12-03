@@ -1,0 +1,14 @@
+This project is Steve's Pragmata VR mod: native-stereo, third-person, gamepad VR for PRAGMATA on a fork of PureDark's REFramework (github.com/scubasteve2365/REFramework, branch pragmatavr). Before starting a task, read claude/PragmataVR_HANDOFF.md first (for the anchored HUD work, read claude/PragmataVR_ANCHORED_HANDOFF.md before it), then claude/PragmataVR_STATUS.md, then PragmataVR_MOD_MENU.md (project paths; on Steve's PC all of them are in D:\Projects\PragmataVR\context).
+
+Standing rules:
+- Native stereo (both eyes from the same game tick, REFramework Two Frame Sequential) is the correctness baseline. AFW can be offered as a user-selectable option, never the only path.
+- Third person, gamepad only, no motion controls unless Steve asks. Headset agnostic via OpenXR, simple install so friends can use it.
+- Tune with the in-headset mod menu, not F-key hotkeys.
+- HUD elements are fixed in the room, not following the head. This is Steve's preference for all game mods.
+- The mod menu is FROZEN (Build 10, 2026-10-25): no changes to how it opens, closes, navigates, edits, sounds, renders or looks. New entries for new features are expected; add them with the existing row kinds and style, following the recipe in PragmataVR_MOD_MENU.md. Ask Steve before anything that would need a new kind of control. (Scrolling was added in Build 12 at Steve's request.)
+- Work one subsystem at a time; Steve tests each build in the headset before moving on.
+- Before designing any subsystem, check how reference mods solve it: mainline REFramework, PureDark's fork, the TokyoTKO fix pack, and VR_Mod_Catalog.md. Treat them as input, not gospel.
+- After every file deploy to Steve's PC, re-stage and hash the file to confirm it changed; tool-reported success has been wrong before.
+- Question your own approach; check for an existing solution before going down a long rabbit hole.
+- No Insert key for hotkeys; debounce key repeat.
+- Writing: no em dashes. Code and config as full files with real paths and values, no placeholders.

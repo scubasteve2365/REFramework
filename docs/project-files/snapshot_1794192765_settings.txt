@@ -1,0 +1,251 @@
+# PragmataVR 3D HUD tuning. Saved changes apply within about a second, no restart needed.
+# The VR mod menu (hold both thumbstick clicks or F1) rewrites this file whenever a value changes.
+# Menu: hold both thumbstick clicks (about half a second) or F1 to open; both clicks, B or F1 close. D-pad / arrows navigate, A / Enter edits the highlighted value
+#   (Left/Right change it, RB / Shift = big steps, A or B = done), or runs an action.
+#   B / Backspace = stop editing or close. Pause = snapshot of both eyes.
+# <element>.size / .x / .y / .gap: hack, health, stamina, weapons, tutorial. x/y/gap in layout units (1920x1080 basis).
+# <element>.flat_size / .flat_x / .flat_y / .flat_gap: the values used in Fixed and Follows Head modes (canvas pixels, flat_y positive = down).
+# scale_about_center = 1: size grows each element around its own center (hack always uses the panel origin).
+# <group>.<field>.invert lines are ignored since v0.9.0 (the INV boxes are gone; directions are fixed in code).
+# hack_locked = 1 stops the menu changing the hacking circle.
+ini_version=15
+enabled=1
+eye_mode=0
+zoom=1.0000
+depth_shift=0.0000
+y_sign=1
+log_elements=1
+# collapsed: mod menu sections that are collapsed (sum of: 1 VIEW, 2 DEVELOPER, 4 hack, 8 health, 16 stamina, 32 weapons, 64 tutorial,
+#   128 PERFORMANCE, 256 ENEMY HEALTH BARS, 512 ITEM PICKUPS, 1024 DAMAGE NUMBERS,
+#   2048 OBJECTIVE, 4096 SUBTITLES, 8192 RETICLE).
+collapsed=16250
+show_boxes=0
+# menu_native: 1 = NATIVE while a full-screen menu is open (Build 55). hide_low_health: 1 = no red screen
+#   edges at low health (Build 57).
+hide_low_health=1
+# sharp_textures: 1 = keep high resolution textures loaded in VR (Build 59).
+sharp_textures=0
+# max_detail: 1 = highest mesh detail everywhere, all texture mip levels, every texture at top streaming
+#   priority (Build 68, experimental; more GPU and VRAM use).
+max_detail=0
+# decoupled_pitch: 1 = REFramework's Decoupled Camera Pitch on (the view stays level when the camera tilts) (1.0.1).
+decoupled_pitch=0
+# reticle_new: 1 = gun reticle on its own layer (RETICLE Size and Distance), 0 = original drawing (Build 61).
+reticle_new=1
+# reticle_auto_depth: 1 = the reticle is shown at the depth of what the aim is on (the game's depth buffer, AFW
+#   render mode), 0 = always at RETICLE Distance. reticle_depth_min / _max: nearest and furthest depth used (m).
+#   reticle_depth_smooth: smoothing time (s). screen.reticle_depth_scale: size with depth (menu Depth Scale).
+reticle_auto_depth=0
+reticle_depth_min=1.00
+reticle_depth_max=100.0
+reticle_depth_smooth=0.060
+# subtitle_gui: the GUI that draws the subtitles (Build 61; none = subtitles not moved to a panel).
+# subtitle_pin: 1 = subtitles held at their screen spot while shown on their panel (not next to the speaker).
+subtitle_gui=ui2010Gui
+subtitle_pin=1
+# subtitles_new: 1 = subtitles on their own panel, 0 = original drawing (Build 62).
+subtitles_new=1
+# subtitle_share: 1 = objective banner and subtitles take turns in their shared capture spot, both on their
+#   panels; 0 = subtitles give way (drawn in the eyes) while the objective banner shows (Build 66).
+subtitle_share=1
+# subtitle_menu_native: 1 = NATIVE (no AFW) while a subtitle line shows over a window or menu that covers the
+#   subtitles' band (they are drawn in the eyes then), whatever Native in menus says (Build 67).
+subtitle_menu_native=0
+# items_area: item pickups area. 0 = automatic (big area only while a replicator list is open), 1 = always big,
+#   2 = always the small field area (Build 61).
+items_area=0
+menu_native=0
+hud_fixed=1
+lock_invert=0
+hide_ghost=1
+# hide_blur = 1: FLAT mode hides the frosted glass behind HUD elements.
+hide_blur=1
+# flat_screen = 1: FLAT mode draws the 3D panels as Screen views (0 = World views, Builds 21-23).
+flat_screen=1
+scale_about_center=1
+# companion_mode: 0 = companion layers drawn with their element, 1 = REFramework's floating sheet, 2 = hidden.
+companion_mode=0
+# hud_mode: 1 = Follows Head (the HUD moves with your headset), 2 = Fixed (the HUD stays put in one place in front of
+#   you; screen.* = its size, distance and place). Both use the <element>.flat_* values. 0 = old 3D mode (retired).
+hud_mode=2
+# engine_overlay: test of the engine's overlay layer draw (0 = default, 1 = skipped, 2 = drawn).
+engine_overlay=0
+# glued_hud_removed = 1: test, the UI is kept out of the eye images (only the HUD panel shows it).
+glued_hud_removed=1
+# PERFORMANCE (Build 35). render_mode: 0 = NATIVE (Two Frame Sequential), 1 = AFW (Alternate Frame Warping).
+#   sharpening and desktop_mirror: 1 = on. perf_log = 1: frame time summary in re2_framework_log.txt every 10 s.
+render_mode=1
+sharpening=0
+desktop_mirror=0
+perf_log=0
+# world_hud_projection (Build 38): 1 = hacking circle, reticle and enemy markers use the headset's own projection
+#   (right place and shape on any headset; hack.headset_* values), 0 = the game's flat projection (hack.flat_*).
+world_hud_projection=0
+# fixed_capture_corners (Build 39): 1 = Fixed mode cuts the panel elements out in the corners of the eye images
+#   (outside the lens view), 0 = at their own place in the game layout.
+fixed_capture_corners=1
+# enemy_bar.x / .y (Build 40): enemy health bar shift in canvas pixels (y positive = down), headset projection only.
+hide_hack_backdrop=1
+# HUD fixes (Build 46, applied on the main thread): 1 = on. fix_brackets = no hacking target brackets,
+#   fix_label = location label at full brightness, fix_door_vfx / fix_gauge_vfx = door hack / hacking gauge effects hidden.
+fix_brackets=1
+fix_label=1
+fix_door_vfx=1
+fix_gauge_vfx=1
+# screen_probe (Build 48, diagnostic): 1 = log which game functions turn world positions into screen positions.
+screen_probe=0
+enemy_bar.locked=1
+damage_locked=1
+# shift_damage (Build 43): 1 = move the damage numbers by enemy_bar.damage_x / damage_y (off while a crash is tested).
+shift_damage=1
+# marker_fix (Build 50): 1 = enemy bars, damage numbers and world markers corrected for the headset's projection.
+#   marker_vscale = vertical factor of that correction. marker_trim.x / .y = fine-tune in canvas px (y positive = down).
+marker_fix=1
+marker_vscale=1.600
+marker_trim.x=0.00
+marker_trim.x.invert=0
+marker_trim.y=-85.00
+marker_trim.y.invert=0
+marker_trim.damage_x=25.00
+marker_trim.damage_x.invert=0
+marker_trim.damage_y=-100.00
+marker_trim.damage_y.invert=0
+hack.headset_size=0.7903
+hack.headset_x=-270.00
+hack.headset_y=150.00
+hack.headset_gap=0.00
+screen.width=100.00
+screen.yaw=0.00
+screen.pitch=0.00
+screen.reticle_distance=9.10
+screen.world_scale=2.50
+screen.reticle_depth_scale=0.30
+# screen.distance = HUD distance in meters (the room-fixed HUD is shown as a panel this far in front of you).
+screen.distance=2.50
+# menu.distance in meters, menu.scale = text size (1.00 = 100%), menu.pitch in degrees,
+# menu.click_volume = click sound level (0 = off, 0.50 = half, 1.00 = full).
+menu.distance=2.50
+menu.distance.invert=0
+menu.scale=1.45
+menu.scale.invert=0
+menu.pitch=-5.00
+menu.pitch.invert=0
+menu.click_volume=0.10
+menu.click_volume.invert=0
+hack.size=0.9322
+hack.x=-275.00
+hack.y=-75.00
+hack.gap=12.00
+hack.locked=0
+hack.flat_size=0.4332
+hack.flat_x=-415.00
+hack.flat_y=100.00
+hack.flat_gap=80.00
+hack.size.invert=0
+hack.x.invert=0
+hack.y.invert=0
+hack.gap.invert=0
+health.size=1.0000
+health.x=0.00
+health.y=0.00
+health.gap=0.00
+health.locked=1
+health.flat_size=0.6489
+health.flat_x=300.00
+health.flat_y=-45.00
+health.flat_gap=240.00
+health.size.invert=0
+health.x.invert=0
+health.y.invert=0
+health.gap.invert=0
+stamina.size=1.0000
+stamina.x=0.00
+stamina.y=0.00
+stamina.gap=0.00
+stamina.locked=1
+stamina.flat_size=0.9236
+stamina.flat_x=-50.00
+stamina.flat_y=-80.00
+stamina.flat_gap=240.00
+stamina.size.invert=0
+stamina.x.invert=0
+stamina.y.invert=0
+stamina.gap.invert=0
+weapons.size=1.0000
+weapons.x=0.00
+weapons.y=0.00
+weapons.gap=0.00
+weapons.locked=1
+weapons.flat_size=0.6490
+weapons.flat_x=-330.00
+weapons.flat_y=20.00
+weapons.flat_gap=200.00
+weapons.size.invert=0
+weapons.x.invert=0
+weapons.y.invert=0
+weapons.gap.invert=0
+tutorial.size=1.0000
+tutorial.x=0.00
+tutorial.y=0.00
+tutorial.gap=0.00
+tutorial.locked=0
+tutorial.flat_size=0.5547
+tutorial.flat_x=320.00
+tutorial.flat_y=40.00
+tutorial.flat_gap=250.00
+tutorial.size.invert=0
+tutorial.x.invert=0
+tutorial.y.invert=0
+tutorial.gap.invert=0
+items.size=1.0000
+items.x=0.00
+items.y=0.00
+items.gap=0.00
+items.locked=1
+items.flat_size=0.5066
+items.flat_x=-330.00
+items.flat_y=190.00
+items.flat_gap=200.00
+items.size.invert=0
+items.x.invert=0
+items.y.invert=0
+items.gap.invert=0
+objective.size=1.0000
+objective.x=0.00
+objective.y=0.00
+objective.gap=0.00
+objective.locked=1
+objective.flat_size=0.5480
+objective.flat_x=0.00
+objective.flat_y=120.00
+objective.flat_gap=200.00
+objective.size.invert=0
+objective.x.invert=0
+objective.y.invert=0
+objective.gap.invert=0
+subtitles.size=1.0000
+subtitles.x=0.00
+subtitles.y=0.00
+subtitles.gap=0.00
+subtitles.locked=0
+subtitles.flat_size=0.6472
+subtitles.flat_x=0.00
+subtitles.flat_y=-95.00
+subtitles.flat_gap=0.00
+subtitles.size.invert=0
+subtitles.x.invert=0
+subtitles.y.invert=0
+subtitles.gap.invert=0
+reticle.size=1.0000
+reticle.x=0.00
+reticle.y=0.00
+reticle.gap=0.00
+reticle.locked=1
+reticle.flat_size=0.5775
+reticle.flat_x=0.00
+reticle.flat_y=0.00
+reticle.flat_gap=-10.00
+reticle.size.invert=0
+reticle.x.invert=0
+reticle.y.invert=0
+reticle.gap.invert=0
