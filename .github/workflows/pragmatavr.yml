@@ -1,7 +1,6 @@
 name: PragmataVR build
+# Manual only: builds are made locally, not on every push.
 on:
-  push:
-    branches: [pragmatavr]
   workflow_dispatch:
 permissions:
   contents: write
