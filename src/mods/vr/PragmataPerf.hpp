@@ -28,6 +28,18 @@
 
 #include <spdlog/spdlog.h>
 
+namespace pragmatavr::speed {
+// 1.3: headset frames for the SPEED line, fed from OpenXR::synchronize_frame (always on, unlike perf).
+inline std::atomic<uint64_t> g_xr_frames{0};
+inline std::atomic<int64_t> g_period_ns{0};
+inline void on_xr_wait(int64_t period_ns) {
+    if (period_ns > 0) {
+        g_period_ns.store(period_ns, std::memory_order_relaxed);
+        g_xr_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+} // namespace pragmatavr::speed
+
 namespace pragmatavr::perf {
 
 inline std::atomic<bool> g_enabled{true};

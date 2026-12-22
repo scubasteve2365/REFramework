@@ -67,6 +67,11 @@
 #include "vr/PragmataHud.hpp"
 #include "vr/PragmataMenuFont.hpp"
 #include "vr/PragmataPerf.hpp"
+#include "vr/PragmataResetLinks.hpp"
+#include "vr/PragmataDualSense.hpp" // 1.3
+#include "vr/PragmataXrStart.hpp" // 1.3
+#include "vr/PragmataKeyBlock.hpp" // 1.3
+#include "../DInputHook.hpp"
 #include <limits>
 #endif
 #include <MinHook.h>
@@ -1319,6 +1324,10 @@ uintptr_t hookVtable(void* target, int index, void* detours) {
 }
 
 // Called when the mod is initialized
+namespace {
+void pragmata_setup_dualsense(); // 1.3, defined with the gamepad hook below
+}
+
 std::optional<std::string> VR::on_initialize_d3d_thread() try {
 
     // #############################
@@ -1375,6 +1384,7 @@ std::optional<std::string> VR::on_initialize_d3d_thread() try {
     if (auto mr = MH_Initialize(); mr != MH_OK) {
         spdlog::error("MH_Initialize failed: {}", (INT)mr);
     }
+    pragmata_setup_dualsense(); // 1.3: early, before the game opens the pad
     
     auto dllNGX = GetModuleHandle("_nvngx.dll");
     if (!dllNGX)
@@ -1590,6 +1600,13 @@ void VR::on_lua_state_created(sol::state& lua) {
         "set_handle_pause", [](VR* vr, bool state) { 
             return vr->get_runtime()->handle_pause = state;
         },
+#if defined(PRAGMATA)
+        // Build 131: the mod menu's Head aim setting, read-only, for pragmata_head_aim_probe.lua.
+        "is_head_aim_enabled", [](VR* vr) { return pragmatavr::HudTuning::get().tune()->head_aim; },
+        // Build 132: the script reports 0 = shots follow the camera, 1 = shots follow the head, 2 = it stopped after an error,
+        // 3 = they would follow the head, but the player is not aiming (Build 133).
+        "set_head_aim_state", [](VR* vr, int state) { pragmatavr::head_aim_report(state); },
+#endif
         "unhide_crosshair", &VR::unhide_crosshair
     );
 
@@ -1722,6 +1739,7 @@ std::optional<std::string> VR::initialize_openxr() {
 
         m_openxr->loaded = false;
         m_openxr->error = "Could not load openxr_loader.dll";
+        pragmatavr::xrstart::failed("could not load openxr_loader.dll", 1); // 1.3
 
         return std::nullopt;
     }
@@ -1742,6 +1760,7 @@ std::optional<std::string> VR::initialize_openxr() {
 
     // We may just be restarting OpenXR, so try to find an existing instance first
     if (m_openxr->instance == XR_NULL_HANDLE) {
+        pragmatavr::xrstart::log_runtime_and_layers(); // 1.3
         std::vector<const char*> extensions{};
 
         if (g_framework->is_dx12()) {
@@ -1758,6 +1777,15 @@ std::optional<std::string> VR::initialize_openxr() {
         std::vector<XrExtensionProperties> exts(extCount, {XR_TYPE_EXTENSION_PROPERTIES});
         res = xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
         assert(res == XR_SUCCESS);
+
+        {
+            // 1.3: every instance extension the runtime offers
+            std::string names;
+            for (const auto& ext : exts) {
+                names += (names.empty() ? "" : ", ") + std::string{ext.extensionName};
+            }
+            spdlog::info("[PragmataVR] XRSTART {} instance extensions (enumerate result {}): {}", exts.size(), (int)res, names);
+        }
 
         bool supportsEyeGaze = false;
         for (const auto& ext : exts) {
@@ -1783,11 +1811,23 @@ std::optional<std::string> VR::initialize_openxr() {
         
         result = xrCreateInstance(&instance_create_info, &m_openxr->instance);
 
+        // 1.3: an add-on that refuses to load gives -32 (XR_ERROR_FILE_ACCESS_ERROR). Retry once with every add-on that has
+        // an off switch switched off for this game only (reference 2.1 TECHNIQUES.md "OpenXR start failures" item 4).
+        if (result == XR_ERROR_FILE_ACCESS_ERROR) {
+            const int off = pragmatavr::xrstart::switch_off_layers();
+            if (off > 0) {
+                spdlog::info("[PragmataVR] XRSTART xrCreateInstance gave -32; retrying with {} add-on(s) switched off", off);
+                result = xrCreateInstance(&instance_create_info, &m_openxr->instance);
+                spdlog::info("[PragmataVR] XRSTART retry without add-ons: {}", (int32_t)result);
+            }
+        }
+
         // we can't convert the result to a string here
         // because the function requires the instance to be valid
         if (result != XR_SUCCESS) {
             m_openxr->error = "Could not create openxr instance: " + std::to_string((int32_t)result);
             spdlog::error("[VR] {}", m_openxr->error.value());
+            pragmatavr::xrstart::failed("the OpenXR runtime would not start (error " + std::to_string((int32_t)result) + ")", (int32_t)result); // 1.3
 
             return std::nullopt;
         }
@@ -1809,11 +1849,27 @@ std::optional<std::string> VR::initialize_openxr() {
         if (result != XR_SUCCESS) {
             m_openxr->error = "Could not create openxr system: " + m_openxr->get_result_string(result);
             spdlog::error("[VR] {}", m_openxr->error.value());
+            pragmatavr::xrstart::failed("no headset found (" + m_openxr->get_result_string(result) + ")", (int32_t)result); // 1.3
 
             return std::nullopt;
         }
     } else {
         spdlog::info("[VR] Found existing openxr system");
+    }
+    {
+        // 1.3: environment blend modes, for support logs
+        uint32_t n = 0;
+        xrEnumerateEnvironmentBlendModes(m_openxr->instance, m_openxr->system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &n, nullptr);
+        std::vector<XrEnvironmentBlendMode> modes(n);
+        if (n > 0) {
+            xrEnumerateEnvironmentBlendModes(m_openxr->instance, m_openxr->system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, n, &n, modes.data());
+        }
+        std::string s;
+        for (auto m : modes) {
+            s += (s.empty() ? "" : ", ") + std::string{m == XR_ENVIRONMENT_BLEND_MODE_OPAQUE ? "opaque" : m == XR_ENVIRONMENT_BLEND_MODE_ADDITIVE ? "additive"
+                : m == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND ? "alpha blend" : "other"};
+        }
+        spdlog::info("[PragmataVR] XRSTART environment blend modes: {}", s.empty() ? "(none)" : s);
     }
 
     // Step 3: Create a session
@@ -2563,8 +2619,14 @@ void VR::apply_hmd_transform(glm::quat& rotation, Vector4f& position) {
     
 
     const auto rotation_offset = get_rotation_offset();
-    const auto current_hmd_rotation = glm::normalize(rotation_offset * glm::quat{get_rotation(0)});
-    
+    auto current_hmd_rotation = glm::normalize(rotation_offset * glm::quat{get_rotation(0)});
+#if defined(PRAGMATA)
+    // Build 131, test switch, off by default: a fake head turn (ini debug_head_yaw, degrees, 0 = off) to test Head aim without a real headset.
+    if (const float yaw = pragmatavr::HudTuning::get().tune()->debug_head_yaw; yaw != 0.0f) {
+        current_hmd_rotation = glm::normalize(current_hmd_rotation * glm::angleAxis(glm::radians(yaw), Vector3f{0.0f, 1.0f, 0.0f}));
+    }
+#endif
+
     glm::quat new_rotation{};
     glm::quat camera_rotation{};
     
@@ -2957,6 +3019,26 @@ void VR::disable_bad_effects() {
         if (is_motion_blur_enabled) {
             set_motion_blur_enable_method->call<void*>(context, render_config, false);
             spdlog::info("[VR] Motion blur disabled");
+        }
+    }
+
+    // 1.3: log whenever the game's VSync, frame rate setting or MaxFps changes while VR runs (reference 2.1 LESSONS_LEARNED.md
+    // "The game's own VSync or frame cap turned back on during VR"), whether or not the mod forces them.
+    if (get_vsync_method != nullptr && get_framerate_setting_method != nullptr) {
+        static int last_vsync = -1;
+        static int last_fr = -1;
+        static float last_max_fps = -1.0f;
+        const int vs = get_vsync_method->call<bool>(context, render_config) ? 1 : 0;
+        const int fr = (int)get_framerate_setting_method->call<via::render::RenderConfig::FramerateType>(context, render_config);
+        const float mf = application->get_max_fps();
+        if (vs != last_vsync || fr != last_fr || mf != last_max_fps) {
+            spdlog::info("[PragmataVR] GAMESET game VSync {} (was {}), frame rate setting {} (was {}), MaxFps {:.0f} (was {:.0f}). {}",
+                vs ? "on" : "off", last_vsync < 0 ? "-" : (last_vsync ? "on" : "off"), fr, last_fr, mf, last_max_fps,
+                (vs && m_force_vsync_settings->value()) ? "VSync turned off again: the headset paces the game"
+                : vs ? "The mod's Force Disable V-Sync is off, so the game's VSync stays on and can halve Native mode's frame rate" : "");
+            last_vsync = m_force_vsync_settings->value() ? 0 : vs;
+            last_fr = fr;
+            last_max_fps = mf;
         }
     }
 
@@ -3372,6 +3454,26 @@ DWORD WINAPI pragmata_xinput_get_state(DWORD index, XINPUT_STATE* state) {
     return result;
 }
 
+// 1.3: DualSense reader for the menu, and the game's DualSense reads held back while the menu is open.
+void pragmata_setup_dualsense() {
+    MH_Initialize(); // no-op when already initialized
+    pragmatavr::ds::install();
+    pragmatavr::keyblock::install();
+    DInputHook::s_block_keys = []() { return pragmatavr::HudTuning::get().should_block_keys(); };
+    pragmatavr::HudTuning::get().extra_pad = [](WORD& b, uint8_t& lt, uint8_t& rt, float& lx, float& ly) -> bool {
+        pragmatavr::ds::DsState s{};
+        if (!pragmatavr::ds::read_state(&s)) {
+            return false;
+        }
+        b = s.buttons;
+        lt = s.lt;
+        rt = s.rt;
+        lx = s.lx;
+        ly = s.ly;
+        return true;
+    };
+}
+
 void pragmata_setup_gamepad() {
     static bool done = false;
     if (done) {
@@ -3379,6 +3481,7 @@ void pragmata_setup_gamepad() {
     }
     done = true;
 
+    pragmata_setup_dualsense(); // 1.3 (once; also called at D3D start)
     auto& hud = pragmatavr::HudTuning::get();
     HMODULE xinput = GetModuleHandleW(L"xinput1_4.dll");
     if (xinput == nullptr) {
@@ -3457,6 +3560,9 @@ PragmataRowView pragmata_row_view(const pragmatavr::HudTune& t, const pragmatavr
             v.value = pragmatavr::HudTuning::format_screen(t, row.field);
             v.invert_on = t.screen_invert[row.field];
             v.dim = !t.hud_panel && (t.flat_test || !t.hud_fixed); // ANCHORED panel, or the room-fixed 3D HUD
+            if (row.field == pragmatavr::ScreenResolution) {
+                v.dim = false; // 1.3
+            }
             if (row.field == pragmatavr::ScreenReticleDist || row.field == pragmatavr::ScreenReticleDepthScale) {
                 v.dim = !pragmatavr::reticle_layer_on(t) || pragmatavr::group_locked(t, pragmatavr::GroupReticle) ||
                         (row.field == pragmatavr::ScreenReticleDepthScale && !pragmatavr::reticle_depth_on(t)); // Build 61 / 69
@@ -3519,6 +3625,20 @@ PragmataRowView pragmata_row_view(const pragmatavr::HudTune& t, const pragmatavr
             case pragmatavr::ReticleModeDepth: v.value = "DEPTH-BASED"; v.value_color = ACCENT; break;
             case pragmatavr::ReticleModeNew: v.value = "NEW"; v.value_color = ACCENT; break;
             default: v.value = "ORIGINAL"; v.value_color = AMBER; break;
+            }
+            if (pragmatavr::reticle_mode(t) != pragmatavr::reticle_mode_saved(t)) {
+                v.value = "NEW (HEAD AIM)"; // Build 131: saved as Original, New while Head aim is on
+            }
+            break;
+        case pragmatavr::ActionToggleHeadAim: // Build 131
+            v.value = t.head_aim ? "ON" : "OFF";
+            v.value_color = t.head_aim ? ACCENT : AMBER;
+            if (t.head_aim && pragmatavr::head_aim_state() == pragmatavr::HeadAimStopped) { // Build 132
+                v.value = "STOPPED"; // off and on tries again
+                v.value_color = AMBER;
+            } else if (t.head_aim && pragmatavr::head_aim_state() == pragmatavr::HeadAimNoReport) {
+                v.value = "NO SCRIPT"; // pragmata_head_aim_probe.lua is missing from reframework/autorun, or not running
+                v.value_color = AMBER;
             }
             break;
         case pragmatavr::ActionToggleSharpTextures:
@@ -3645,6 +3765,18 @@ PragmataRowView pragmata_row_view(const pragmatavr::HudTune& t, const pragmatavr
                 v.value_color = AMBER;
             }
         }
+        if (row.action == pragmatavr::ActionLoadBaseline || row.action == pragmatavr::ActionLoadPerformance) {
+            // 1.3: PRESS AGAIN while armed, then DONE (or SOME FAILED) for a few seconds.
+            auto& h = pragmatavr::HudTuning::get();
+            const int64_t nowms = pragmatavr::HudTuning::now_ms_steady();
+            if (h.settings_confirm_action.load() == row.action && nowms < h.settings_confirm_until.load()) {
+                v.value = "PRESS AGAIN";
+                v.value_color = AMBER;
+            } else if (nowms - h.settings_result_ms.load() < 4000 && h.settings_result.load() != 0) {
+                v.value = h.settings_result.load() == 1 ? "DONE" : "SOME FAILED";
+                v.value_color = h.settings_result.load() == 1 ? ACCENT : AMBER;
+            }
+        }
         if (row.action == pragmatavr::ActionResetScreen) {
             v.dim = t.layout_mode != 1;
         } else if (row.action == pragmatavr::ActionResetGroup) {
@@ -3659,6 +3791,33 @@ PragmataRowView pragmata_row_view(const pragmatavr::HudTune& t, const pragmatavr
 
 void VR::on_frame() {
     auto& hud = pragmatavr::HudTuning::get();
+
+    // 1.3: VR DID NOT START banner on the flat window (reference 2.1 STANDARDS.md "Build 1 baseline"): for the first minute
+    // after start, and whenever the mod menu key or both stick clicks are used while VR is not running.
+    if (!get_runtime()->loaded) {
+        if (pragmatavr::xrstart::g_message.empty()) {
+            const auto& err = m_openxr != nullptr && m_openxr->error ? *m_openxr->error : std::string{"VR could not be set up"};
+            pragmatavr::xrstart::failed(err, 0);
+        }
+        static const auto shown_from = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() - shown_from < std::chrono::seconds(60) || hud.menu_open.load()) {
+            ImDrawList* fdl = ImGui::GetForegroundDrawList();
+            const ImVec2 ds = ImGui::GetIO().DisplaySize;
+            const float s = (std::max)(16.0f, ds.y / 40.0f);
+            ImFont* f = ImGui::GetFont();
+            const std::string l1 = pragmatavr::xrstart::g_message;
+            const std::string l2 = "What to do: " + pragmatavr::xrstart::g_step;
+            const std::string l3 = "Details are in re2_framework_log.txt in the game folder (lines with XRSTART). Pragmata VR";
+            const float w = (std::max)({f->CalcTextSizeA(s, FLT_MAX, 0.0f, l1.c_str()).x, f->CalcTextSizeA(s * 0.8f, FLT_MAX, 0.0f, l2.c_str()).x,
+                f->CalcTextSizeA(s * 0.7f, FLT_MAX, 0.0f, l3.c_str()).x}) + s * 2.0f;
+            const ImVec2 p0{(ds.x - w) * 0.5f, s * 2.0f};
+            fdl->AddRectFilled(p0, ImVec2{p0.x + w, p0.y + s * 4.6f}, IM_COL32(20, 6, 6, 235), s * 0.3f);
+            fdl->AddRect(p0, ImVec2{p0.x + w, p0.y + s * 4.6f}, IM_COL32(230, 60, 50, 255), s * 0.3f, 0, 2.0f);
+            fdl->AddText(f, s, ImVec2{p0.x + s, p0.y + s * 0.5f}, IM_COL32(255, 90, 80, 255), l1.c_str());
+            fdl->AddText(f, s * 0.8f, ImVec2{p0.x + s, p0.y + s * 2.0f}, IM_COL32(240, 240, 240, 255), l2.c_str());
+            fdl->AddText(f, s * 0.7f, ImVec2{p0.x + s, p0.y + s * 3.3f}, IM_COL32(170, 170, 170, 255), l3.c_str());
+        }
+    }
 
     if (!hud.menu_open.load() || !is_hmd_active()) {
         hud.menu_rect_valid = false;
@@ -3748,7 +3907,41 @@ void VR::on_frame() {
         {"B", "Done"},
         {"", ""},
     }};
-    const char* KEYBOARD_LINE = "KEYBOARD    Arrows = navigate / change    PgUp / PgDn = tabs    Shift = bigger steps    Enter = select / edit / done    Backspace = back / close    F1 = open / close";
+    const char* KEYBOARD_LINE = "KEYBOARD    Arrows = navigate / change    PgUp / PgDn = tabs    Shift = bigger steps    Enter = select / edit / done    Backspace / Esc = back / close    F1 = open / close";
+    // 1.3: PlayStation button names while the last pad used is a DualSense.
+    static constexpr ChipList PS_NAV_CHIPS{{
+        {"L3 + R3", "Open / close"},
+        {"L2 / R2", "Tabs"},
+        {"D-PAD", "Navigate"},
+        {"CROSS", "Select / edit"},
+        {"CIRCLE", "Close"},
+    }};
+    static constexpr ChipList PS_EDIT_CHIPS{{
+        {"LEFT / RIGHT", "Change value"},
+        {"R1", "Bigger steps"},
+        {"CROSS", "Done"},
+        {"CIRCLE", "Done"},
+        {"", ""},
+    }};
+    const bool ps_pad = pragmatavr::HudTuning::get().pad_is_ps.load();
+    const auto ps_text = [](std::string s) {
+        static const std::pair<const char*, const char*> SWAPS[] = {
+            {"A or B", "Cross or Circle"}, {"A = ", "Cross = "}, {"B = ", "Circle = "}, {"B or ", "Circle or "}, {"B, ", "Circle, "},
+            {"RB ", "R1 "}, {"LT / RT", "L2 / R2"}};
+        for (const auto& [from, to] : SWAPS) {
+            size_t at = s.find(from);
+            while (at != std::string::npos) {
+                if (at == 0 || !std::isalnum((unsigned char)s[at - 1])) {
+                    s.replace(at, std::strlen(from), to);
+                    at = s.find(from, at + std::strlen(to));
+                } else {
+                    at = s.find(from, at + 1);
+                }
+            }
+        }
+        return s;
+    };
+    const auto pad_text = [&](const std::string& s) { return ps_pad ? ps_text(s) : s; };
     const char* EDIT_HINT = "EDITING    Left / Right to change    RB = bigger steps    A or B = done";
     const char* INV_HINT = "A = flip which way Left / Right moves this value";
     const char* PER_PANEL_HINT = "Used only in the per-panel HUD layout (switch it under HUD SCREEN)";
@@ -3756,7 +3949,7 @@ void VR::on_frame() {
 
     // ---- Measure: column widths fit every label, value and header in both bands ----
     float value_w = 0.0f;
-    for (const char* s : {"NATIVE", "GAME SCREEN", "FIXED IN ROOM", "FOLLOWS HEAD", "PER-PANEL", "UNLOCKED", "FLIPPED", "HIDDEN",
+    for (const char* s : {"PRESS AGAIN", "SOME FAILED", "NATIVE", "GAME SCREEN", "FIXED IN ROOM", "FOLLOWS HEAD", "PER-PANEL", "UNLOCKED", "FLIPPED", "HIDDEN",
              "+4000", "-4000", "10.0 m", "+60 deg", "140 deg", "200%", "100%", "OFF", "8.00x", "ELEMENT CENTER", "PANEL ORIGIN", "WITH ELEMENT", "REFRAMEWORK", "DEFAULT", "PANEL", "REMOVED"}) {
         value_w = (std::max)(value_w, text_w(bold, fs, s));
     }
@@ -3817,7 +4010,7 @@ void VR::on_frame() {
     const float title_spacing = title_size * 0.14f;
     const float tier_spacing = tier_size * 0.14f;
     const float title_w = spaced(bold, title_size, 0, 0, 0, "PRAGMATA VR", title_spacing, false) + fs * 0.6f +
-        spaced(bold, title_size, 0, 0, 0, "MOD MENU", title_spacing, false) + gap * 2.0f + text_w(font, small_size, "v1.2");
+        spaced(bold, title_size, 0, 0, 0, "MOD MENU", title_spacing, false) + gap * 2.0f + text_w(font, small_size, "v1.3");
 
     // Build 36: the tab bar (LT, the four tab titles, RT) replaces the two band titles.
     const float tab_gap = std::round(fs * 1.6f);
@@ -3828,7 +4021,7 @@ void VR::on_frame() {
     const float tier_w = tabs_w + 2.0f * (gap * 2.0f + text_w(bold, small_size, "LT"));
 
     float chips_w = 0.0f;
-    for (const auto* list : {&NAV_CHIPS, &EDIT_CHIPS}) {
+    for (const auto* list : {&NAV_CHIPS, &EDIT_CHIPS, &PS_NAV_CHIPS, &PS_EDIT_CHIPS}) {
         float w = 0.0f;
         for (const auto& [button, what] : *list) {
             if (*button != 0) {
@@ -3839,10 +4032,11 @@ void VR::on_frame() {
     }
 
     float hint_w = (std::max)({text_w(font, hint_size, EDIT_HINT), text_w(font, hint_size, INV_HINT), text_w(font, hint_size, PER_PANEL_HINT),
-        text_w(font, hint_size, HEADER_HINT)});
+        text_w(font, hint_size, HEADER_HINT), text_w(font, hint_size, ps_text(EDIT_HINT).c_str()), text_w(font, hint_size, ps_text(INV_HINT).c_str())});
     for (const auto& row : rows) {
         if (row.kind != Kind::Header) {
             hint_w = (std::max)(hint_w, text_w(font, hint_size, row.hint.c_str()));
+            hint_w = (std::max)(hint_w, text_w(font, hint_size, ps_text(row.hint).c_str())); // 1.3
         }
     }
 
@@ -3910,7 +4104,7 @@ void VR::on_frame() {
     {
         const float tx = left + spaced(bold, title_size, left, y, TEXT_BRIGHT, "PRAGMATA VR", title_spacing, true) + fs * 0.6f;
         spaced(bold, title_size, tx, y, ACCENT, "MOD MENU", title_spacing, true);
-        put(font, small_size, right - text_w(font, small_size, "v1.2"), y + (title_size - small_size) * 0.75f, TEXT_DIM, "v1.2");
+        put(font, small_size, right - text_w(font, small_size, "v1.3"), y + (title_size - small_size) * 0.75f, TEXT_DIM, "v1.3");
 
         const float ly = std::floor(y + title_size * 1.25f + fs * 0.25f);
         dl->AddLine(ImVec2{left, ly}, ImVec2{right, ly}, ACCENT_FAINT, 1.0f);
@@ -4094,19 +4288,23 @@ void VR::on_frame() {
         if (selected_row->kind == Kind::Header) {
             put(font, hint_size, left, y, TEXT, HEADER_HINT);
         } else if (editing) {
-            put(font, hint_size, left, y, ACCENT, EDIT_HINT);
+            put(font, hint_size, left, y, ACCENT, pad_text(EDIT_HINT).c_str());
         } else if (on_invert && selected_row->kind == Kind::Value) {
-            put(font, hint_size, left, y, TEXT, INV_HINT);
+            put(font, hint_size, left, y, TEXT, pad_text(INV_HINT).c_str());
         } else if (per_panel) {
             put(font, hint_size, left, y, AMBER, PER_PANEL_HINT);
         } else {
-            put(font, hint_size, left, y, TEXT, selected_row->hint.c_str());
+            std::string hint = pad_text(selected_row->hint);
+            if (selected_row->group == pragmatavr::GROUP_SCREEN && selected_row->field == pragmatavr::ScreenResolution) {
+                hint += m_resolution_hint; // 1.3: running now and next launch
+            }
+            put(font, hint_size, left, y, TEXT, hint.c_str());
         }
     }
     y += std::round(hint_size * 1.6f);
 
     float cx = left;
-    for (const auto& [button, what] : editing ? EDIT_CHIPS : NAV_CHIPS) {
+    for (const auto& [button, what] : editing ? (ps_pad ? PS_EDIT_CHIPS : EDIT_CHIPS) : (ps_pad ? PS_NAV_CHIPS : NAV_CHIPS)) {
         if (*button != 0) {
             cx += chip(cx, y, button, what, true);
         }
@@ -4142,6 +4340,28 @@ void VR::on_present() {
     pragmatavr::HudTuning::get().poll_pad();
     // Build 40: Recenter view (mod menu, GENERAL tab): forward and position reset to where the player is now, the same
     // as REFramework's own recenter and standing origin keys, so Quest players do not need a controller to recenter.
+    // 1.3: automatic recenter once at start (reference 2.1 STANDARDS.md "Build 1 baseline"): 3 s after the headset session
+    // first reaches state 5 (focused, so the dashboard is closed and the game is past its first frames). Recenters the
+    // view, the HUD and the menu, as the menu's Recenter does.
+    {
+        static bool fired = false;
+        static std::chrono::steady_clock::time_point focused_at{};
+        const bool focused = is_hmd_active() && get_runtime()->is_openxr() && m_openxr->session_state == XR_SESSION_STATE_FOCUSED;
+        if (!fired) {
+            if (!focused) {
+                focused_at = {};
+            } else if (focused_at == std::chrono::steady_clock::time_point{}) {
+                focused_at = std::chrono::steady_clock::now();
+            } else if (std::chrono::steady_clock::now() - focused_at >= std::chrono::seconds(3)) {
+                fired = true;
+                auto& hud = pragmatavr::HudTuning::get();
+                hud.view_recenter_requested = true;
+                hud.recenter_requested = true;
+                hud.menu_place_requested = true;
+                spdlog::info("[PragmataVR] AUTO RECENTER fired (3 s after the headset session was focused)");
+            }
+        }
+    }
     if (pragmatavr::HudTuning::get().view_recenter_requested.exchange(false) && is_hmd_active()) {
         recenter_view();
         set_standing_origin(get_position(0));
@@ -4165,6 +4385,36 @@ void VR::on_present() {
         const bool sub_over_menu = pt->subtitle_menu_native && pt->subtitles_new && pragmatavr::g_subtitles_shown.load(std::memory_order_relaxed) &&
                                    pragmatavr::g_subtitle_yield.load(std::memory_order_relaxed) && pragmatavr::menu_or_window_up(now_ms);
         const bool in_menu = in_boot || sub_over_menu || (pt->menu_native && now_ms - pragmatavr::g_menu_drawn_ms.load(std::memory_order_relaxed) < 1000);
+        // 1.3: Resolution (mod menu, GENERAL): percent of the size OpenXR recommends, kept in the mod's ini and written to
+        // REFramework's OpenXRResolutionScale, which sizes the eye images at the next launch. No ini value yet: REFramework's
+        // value is taken over.
+        {
+            auto& hud = pragmatavr::HudTuning::get();
+            const float rf_pct = std::round(m_resolution_scale->value() * 100.0f);
+            const float pct = pt->screen[pragmatavr::ScreenResolution];
+            static bool told = false;
+            if (pct <= 0.0f) {
+                hud.set_screen_value(pragmatavr::ScreenResolution, std::clamp(rf_pct, 50.0f, 200.0f));
+                spdlog::info("[PragmataVR] RESOLUTION {:.0f}% taken from re2_fw_config.txt into the mod settings", rf_pct);
+            } else if (std::fabs(pct - rf_pct) > 0.5f) {
+                m_resolution_scale->value() = pct / 100.0f;
+                g_framework->request_save_config();
+                spdlog::info("[PragmataVR] RESOLUTION set to {:.0f}% for the next launch (was {:.0f}%)", pct, rf_pct);
+            }
+            const bool have_rec = m_openxr != nullptr && !m_openxr->view_configs.empty();
+            const uint32_t rec_w = have_rec ? m_openxr->view_configs[0].recommendedImageRectWidth : 0;
+            const uint32_t rec_h = have_rec ? m_openxr->view_configs[0].recommendedImageRectHeight : 0;
+            const float next = pct > 0.0f ? pct : rf_pct;
+            if (rec_w != 0) {
+                m_resolution_hint = fmt::format(". Now {}x{} per eye ({:.0f}%), next launch {}x{} ({:.0f}%)", get_hmd_width(), get_hmd_height(),
+                    m_openxr->resolution_scale * 100.0f, (uint32_t)(rec_w * next / 100.0f), (uint32_t)(rec_h * next / 100.0f), next);
+                if (!told) {
+                    told = true;
+                    spdlog::info("[PragmataVR] RESOLUTION headset asks for {}x{} per eye; running {}x{} ({:.0f}%)", rec_w, rec_h, get_hmd_width(),
+                        get_hmd_height(), m_openxr->resolution_scale * 100.0f);
+                }
+            }
+        }
         // 1.0.1: Decoupled Camera Pitch lives in the mod's ini (remembered across launches). The ini value is applied to
         // REFramework's setting; a change made in REFramework's own menu is taken into the ini. First launch with no ini
         // value: REFramework's current value (from re2_fw_config.txt) is taken over.
@@ -4198,7 +4448,8 @@ void VR::on_present() {
         const int want_technique = pt->render_afw && !in_menu ? ALTERNATE_FRAME_WARPING : SEQUENTIAL_FRAME;
         bool changed = false;
 
-        if (m_rendering_technique->value() != want_technique) {
+        if (m_rendering_technique->value() != want_technique && !pragmata_reset::hold_switch(pt->fix_reset_links)) {
+            pragmata_reset::on_switch(want_technique == SEQUENTIAL_FRAME);
             m_rendering_technique->value() = want_technique;
             changed = true;
         }
@@ -6268,6 +6519,264 @@ void VR::on_wait_rendering(void* entry) {
     }
 }
 
+// 1.3: game speed (reference 2.1 TECHNIQUES.md "Stability, reverse engineering and logging"). Once per game tick (UpdateBehavior)
+// it adds DeltaTime / BaseFps * GlobalSpeed * Scene TimeScale, the same sum the 2026-11-10 speed measurement
+// used: RE Engine's DeltaTime is in 60 Hz frames. Every 5 s while VR runs: one SPEED line with game seconds per real
+// second, headset rate, headset frames, game ticks and tick length; a plain-words warning when a settled window is more
+// than 5 percent off (windows with a tick at the MaxDeltaTime cap, a load hitch, or a render mode switch are skipped);
+// and a PACING line when the headset's frames arrive steadily slower than the rate it reports.
+// 1.3: Load VR baseline settings / Load best VR performance. The game's own options (app.OptionManager, ids are the
+// app.OptionID hashes; enum indices from the game's own value lists, probed 2026-11-12, RE_NOTES.md). Each write is
+// read back and logged; then outputConfig saves the game's config.ini so the game's options screen and the next launch agree.
+static void pragmata_apply_game_settings(int which) {
+    auto om = sdk::get_managed_singleton<::REManagedObject>("app.OptionManager");
+    if (om == nullptr) {
+        spdlog::error("[PragmataVR] SETTINGS app.OptionManager not found; nothing changed");
+        pragmatavr::HudTuning::get().settings_result = 2;
+        pragmatavr::HudTuning::get().settings_result_ms = pragmatavr::HudTuning::now_ms_steady();
+        return;
+    }
+    struct Item {
+        const char* name;
+        uint32_t id;
+        bool is_bool;
+        int value; // bool 0/1, enum index
+        const char* expect;
+    };
+    static const Item BASELINE[] = {
+        {"VSync", 1077850620u, true, 0, "OFF"},
+        {"FrameRateSetting", 3972767795u, false, 0, "Variable"},
+        {"FrameGeneration", 336314991u, false, 0, "Off"},
+        {"MotionBlur", 2715564418u, true, 0, "OFF"},
+        {"LensDistortion", 651498577u, false, 0, "OFF"},
+        {"DynamicResolution", 4268962552u, true, 0, "OFF"},
+        {"ColorSpace", 1034389856u, false, 0, "ForPCMonitor"},
+    };
+    static const Item PERFORMANCE[] = {
+        {"RayTracing", 1231647498u, true, 0, "OFF"},
+        {"PathTracing", 907911476u, true, 0, "OFF"},
+        {"ShadowQuality", 2249733132u, false, 2, "STANDARD"},
+        {"VolumeLightQuality", 690949234u, false, 2, "LOW"},
+        {"EffectQuality", 95044601u, false, 1, "Medium"},
+        {"GIQuality", 3982861215u, false, 1, "Middle"},
+        {"StrandHair", 3062278891u, false, 1, "Strand_Low"},
+        {"MeshQuality", 3648864883u, false, 0, "STANDARD"},
+        {"ScreenSpaceReflection", 3022005883u, true, 0, "OFF"},
+        {"ContactShadow", 1702640380u, true, 0, "OFF"},
+        {"FrameGeneration", 336314991u, false, 0, "Off"},
+        {"DynamicResolution", 4268962552u, true, 0, "OFF"},
+        {"MotionBlur", 2715564418u, true, 0, "OFF"},
+    };
+    auto read_str = [&](uint32_t id) -> std::string {
+        auto ov = sdk::call_object_func_easy<::REManagedObject*>(om, "getOptionValue", id);
+        if (ov == nullptr) return "(none)";
+        auto s = sdk::call_object_func_easy<::SystemString*>(ov, "get_StringValue");
+        return s != nullptr ? utility::re_string::get_string(s) : std::string{"(null)"};
+    };
+    auto write = [&](const Item& it) -> bool {
+        const std::string before = read_str(it.id);
+        if (it.is_bool) {
+            sdk::call_object_func_easy<bool>(om, "setBoolValue", it.id, it.value != 0);
+        } else {
+            auto h = sdk::call_object_func_easy<::REManagedObject*>(om, "createOptionHandle", it.id);
+            if (h == nullptr) {
+                spdlog::error("[PragmataVR] SETTINGS {}: no option handle", it.name);
+                return false;
+            }
+            sdk::call_object_func_easy<bool>(h, "update", 0.0f);
+            sdk::call_object_func_easy<void*>(h, "setCurrentIndex", it.value);
+            sdk::call_object_func_easy<void*>(h, "fix");
+        }
+        const std::string after = read_str(it.id);
+        const bool ok = after == it.expect;
+        spdlog::info("[PragmataVR] SETTINGS {} {} -> {}{}", it.name, before, after, ok ? "" : fmt::format(" (wanted {})", it.expect));
+        return ok;
+    };
+    bool all = true;
+    if (which == 1) {
+        for (const auto& it : BASELINE) all = write(it) && all;
+    } else {
+        for (const auto& it : PERFORMANCE) all = write(it) && all;
+        // DLSS Quality only where the game offers DLSS (NVIDIA): UpscalingAlgorithm None/FSR1/FSR3/DLSS, DLSSQuality MaxQuality.
+        const std::string algo_before = read_str(3507562885u);
+        Item up{"UpscalingAlgorithm", 3507562885u, false, 3, "DLSS"};
+        if (write(up)) {
+            all = write(Item{"DLSSQuality", 743814448u, false, 4, "MaxQuality"}) && all;
+        } else {
+            spdlog::info("[PragmataVR] SETTINGS DLSS not offered here (upscaler stays {}); left as it was", read_str(3507562885u));
+            if (read_str(3507562885u) != algo_before) {
+                spdlog::warn("[PragmataVR] SETTINGS upscaler changed to {} (was {})", read_str(3507562885u), algo_before);
+            }
+        }
+    }
+    sdk::call_object_func_easy<void*>(om, "outputConfig");
+    spdlog::info("[PragmataVR] SETTINGS {} done{}; config.ini saved", which == 1 ? "Load VR baseline settings" : "Load best VR performance",
+        all ? "" : ", some settings did not take (see above)");
+    pragmatavr::HudTuning::get().settings_result = all ? 1 : 2;
+    pragmatavr::HudTuning::get().settings_result_ms = pragmatavr::HudTuning::now_ms_steady();
+}
+
+void VR::pragmata_speed_tick() {
+    if (const int req = pragmatavr::HudTuning::get().settings_request.exchange(0); req != 0) {
+        pragmata_apply_game_settings(req); // 1.3, on the game thread
+    }
+
+    static double game_s = 0.0;
+    static uint64_t ticks = 0;
+    static double max_tick_ms = 0.0;
+    static int64_t t0 = 0;
+    static uint64_t frames0 = 0;
+    static bool last_afw = false;
+    static bool mode_changed = true;
+    static int slow_windows = 0;
+
+    auto app = sdk::Application::get();
+    if (app == nullptr) {
+        return;
+    }
+    const float dt = app->get_delta_time(); // 60 Hz frames
+    const float gs = sdk::Application::get_global_speed();
+    float ts = 1.0f;
+    if (auto scene = sdk::get_current_scene(); scene != nullptr) {
+        ts = sdk::call_object_func_easy<float>(scene, "get_TimeScale");
+    }
+    game_s += (double)dt / 60.0 * gs * ts;
+    max_tick_ms = (std::max)(max_tick_ms, (double)dt / 60.0 * 1000.0);
+    ++ticks;
+
+    const bool afw = is_using_afw();
+    if (afw != last_afw) {
+        last_afw = afw;
+        mode_changed = true;
+    }
+
+    const int64_t now = pragmatavr::perf::now_ns();
+    {
+        static int64_t first = now;
+        static int told = 0;
+        const double since = (double)(now - first) / 1.0e9;
+        // Developer switch, off unless set: PRAGMATAVR_TYPE_PROBE=sub1,sub2 lists engine types whose name contains one of the
+        // words, with their methods and fields, once, 20 s after start. Players never set it.
+        static bool probed = false;
+        if (!probed && since > 20.0) {
+            probed = true;
+            char env[512]{};
+            if (GetEnvironmentVariableA("PRAGMATAVR_TYPE_PROBE", env, sizeof(env)) > 0) {
+                std::vector<std::string> words;
+                std::string w;
+                for (const char* c = env;; ++c) {
+                    if (*c == ',' || *c == 0) {
+                        if (!w.empty()) words.push_back(w);
+                        w.clear();
+                        if (*c == 0) break;
+                    } else {
+                        w += (char)std::tolower((unsigned char)*c);
+                    }
+                }
+                const auto tdb = sdk::RETypeDB::get();
+                int listed = 0;
+                for (uint32_t i = 0; i < tdb->get_num_types() && listed < 400; ++i) {
+                    const auto td = tdb->get_type(i);
+                    if (td == nullptr) continue;
+                    std::string name = td->get_full_name();
+                    std::string lower = name;
+                    for (auto& ch : lower) ch = (char)std::tolower((unsigned char)ch);
+                    bool hit = false;
+                    bool full = false; // "=name": exact type, every method and field with its type
+                    for (const auto& x : words) {
+                        if (!x.empty() && x[0] == '=') {
+                            if (lower == x.substr(1)) hit = full = true;
+                        } else {
+                            hit = hit || lower.find(x) != std::string::npos;
+                        }
+                    }
+                    if (!hit || lower.find("system.collections") != std::string::npos || lower.find("[]") != std::string::npos) continue;
+                    ++listed;
+                    std::string methods, fields;
+                    int m = 0;
+                    for (auto& md : td->get_methods()) {
+                        if (full || m++ < 80) {
+                            methods += std::string{md.get_name()};
+                            if (full) {
+                                methods += "(" + std::to_string(md.get_num_params()) + ")";
+                            }
+                            methods += " ";
+                        }
+                    }
+                    int f = 0;
+                    for (auto fd : td->get_fields()) {
+                        if (full || f++ < 60) {
+                            fields += std::string{fd->get_name()};
+                            if (full && fd->get_type() != nullptr) {
+                                fields += ":" + fd->get_type()->get_full_name();
+                            }
+                            fields += " ";
+                        }
+                    }
+                    spdlog::info("[PragmataVR] TYPEPROBE {} | methods: {}| fields: {}", name, methods, fields);
+                }
+                spdlog::info("[PragmataVR] TYPEPROBE done, {} types", listed);
+            }
+        }
+        if ((told == 0 && since > 20.0) || (told == 1 && since > 150.0)) {
+            ++told;
+            namespace kb = pragmatavr::keyblock;
+            spdlog::info("[PragmataVR] KEYPATH game keyboard reads so far: GetRawInputBuffer {} (presses hidden {}), GetRawInputData {} ({}), "
+                         "GetKeyboardState {} ({}), DirectInput keyboard {} ({})",
+                kb::g_rib_calls.load(), kb::g_rib_hidden.load(), kb::g_rid_calls.load(), kb::g_rid_hidden.load(), kb::g_kbs_calls.load(),
+                kb::g_kbs_hidden.load(), DInputHook::s_keyboard_reads.load(), DInputHook::s_keyboard_hidden.load());
+        }
+    }
+    const uint64_t frames = pragmatavr::speed::g_xr_frames.load(std::memory_order_relaxed);
+    if (t0 == 0) {
+        t0 = now;
+        frames0 = frames;
+        game_s = 0.0;
+        ticks = 0;
+        max_tick_ms = 0.0;
+        return;
+    }
+    const double real_s = (double)(now - t0) / 1.0e9;
+    if (real_s < 5.0) {
+        return;
+    }
+
+    const double ratio = game_s / real_s;
+    const int64_t period = pragmatavr::speed::g_period_ns.load(std::memory_order_relaxed);
+    const double hz = period > 0 ? 1.0e9 / (double)period : 0.0;
+    const double fps = (double)(frames - frames0) / real_s;
+    const double tps = (double)ticks / real_s;
+    const bool vr = is_hmd_active() && hz > 0.0;
+    const bool hitch = max_tick_ms >= 160.0; // MaxDeltaTime 10 frames = 166.7 ms
+    if (vr) {
+        spdlog::info("[PragmataVR] SPEED game {:.3f} s per real s over {:.1f} s; headset {:.1f} Hz, {:.1f} frames/s; {:.1f} game ticks/s, tick {:.2f} ms "
+                     "(longest {:.1f} ms); GlobalSpeed {:.3f}, TimeScale {:.3f}; {}",
+            ratio, real_s, hz, fps, tps, tps > 0.0 ? 1000.0 / tps : 0.0, max_tick_ms, gs, ts, afw ? "AFW" : "Two Frame Sequential");
+        if (std::fabs(ratio - 1.0) > 0.05 && !hitch && !mode_changed) {
+            spdlog::warn("[PragmataVR] SPEED the game ran {:.0f} percent {} than real time over the last {:.0f} s (not a load or a mode switch)",
+                std::fabs(ratio - 1.0) * 100.0, ratio > 1.0 ? "faster" : "slower", real_s);
+        }
+        // Frames steadily slower than the reported rate (SteamVR throttling, for example). Two windows in a row, not at a hitch.
+        if (!hitch && !mode_changed && fps < hz * 0.9 && fps > 1.0) {
+            if (++slow_windows == 2) {
+                spdlog::warn("[PragmataVR] PACING the headset reports {:.1f} Hz but frames arrive at {:.1f} a second. Check SteamVR's per-app Throttling Behavior",
+                    hz, fps);
+            }
+        } else {
+            if (slow_windows >= 2) {
+                spdlog::info("[PragmataVR] PACING frames back at the reported rate ({:.1f} of {:.1f} Hz)", fps, hz);
+            }
+            slow_windows = 0;
+        }
+    }
+    t0 = now;
+    frames0 = frames;
+    game_s = 0.0;
+    ticks = 0;
+    max_tick_ms = 0.0;
+    mode_changed = false;
+}
+
 void VR::on_pre_application_entry(void* entry, const char* name, size_t hash) {
     if (!get_runtime()->loaded) {
         return;
@@ -6278,6 +6787,9 @@ void VR::on_pre_application_entry(void* entry, const char* name, size_t hash) {
     switch (hash) {
         case "UpdateHID"_fnv:
             on_pre_update_hid(entry);
+            break;
+        case "UpdateBehavior"_fnv:
+            pragmata_speed_tick(); // 1.3: game speed log
             break;
         case "WaitRendering"_fnv:
             on_pre_wait_rendering(entry);
@@ -6722,6 +7234,11 @@ void VR::openvr_input_to_re_engine() {
             m_last_controller_update = now;
         }
     }
+}
+
+// 1.3: while the mod menu is open (and after it closes until every key is up) the game gets no key presses.
+bool VR::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) {
+    return pragmatavr::HudTuning::get().filter_window_message(message, w_param, l_param);
 }
 
 void VR::on_draw_ui() {

@@ -18,6 +18,7 @@
 #include "PragmataHud.hpp"
 #include "PragmataGpuTrace.hpp"
 #include "PragmataDepthProbe.hpp"
+#include "PragmataResetLinks.hpp"
 
 namespace {
 // PragmataVR: copies the VR mod menu (drawn by ImGui into REFramework's IMGUI render target) into the
@@ -1071,7 +1072,8 @@ void pragmata_update_hud_quad(runtimes::OpenXR* openxr) {
             const float k = (std::max)(0.05f, rg.size) * persp;
             const float m_per_canvas_px = dist / (960.0f * m00);
             const glm::vec3 local{tx * dist, ty * dist, -dist};
-            if (tune->head_locked) {
+            const bool follows_head = pragmatavr::reticle_follows_head(*tune); // Build 131: Follows Head, or Head aim on
+            if (follows_head) {
                 e.view_space = true;
                 e.pose.orientation = XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
                 e.pose.position = XrVector3f{local.x, local.y, local.z};
@@ -1088,10 +1090,12 @@ void pragmata_update_hud_quad(runtimes::OpenXR* openxr) {
             }
             e.size = XrExtent2Df{(float)(x1 - x0) / s * m_per_canvas_px * k, (float)(y1 - y0) / s * m_per_canvas_px * k};
             static int rlogs = 0;
-            if (rlogs < 3) {
+            static bool rlast = follows_head;
+            if (rlogs < 3 || (rlast != follows_head && rlogs < 40)) { // Build 131: also when it changes sides
                 ++rlogs;
+                rlast = follows_head;
                 spdlog::info("[PragmataVR] Reticle layer: {} at {:.1f} m, offset tan ({:.3f}, {:.3f}), {:.3f} x {:.3f} m, fov scale {:.3f}",
-                             tune->head_locked ? "view space" : "game camera axis", dist, tx, ty, e.size.width, e.size.height, m00);
+                             follows_head ? "view space" : "game camera axis", dist, tx, ty, e.size.width, e.size.height, m00);
             }
         } else {
             const glm::vec3 local{(dsp[0] - (float)p.src_w * 0.5f) * mpp, ((float)p.src_h * 0.5f - dsp[1]) * mpp, 0.0f};
@@ -1849,7 +1853,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
                     if (SUCCEEDED(hr)) {
                         spdlog::info("[PragmataVR] Snapshot saved: {}", png.string());
-                        // 1.1.1: a JPG too, the only picture type RigA's VRDrop watcher can send to the test rig.
+                        // 1.1.1: a JPG too, easier to send than the PNG.
                         const auto jpg = dir / (hud.snapshot_stem + (i == 0 ? "_left.jpg" : "_right.jpg"));
                         const auto jhr = DirectX::SaveWICTextureToFile(command_queue, snap_tex[i].Get(), GUID_ContainerFormatJpeg, jpg.wstring().c_str(),
                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, &GUID_WICPixelFormat24bppBGR);
@@ -1892,6 +1896,15 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     auto colorDesc = eyeFrameBuffer.color.pTexture->GetDesc();
     static TextureDesc texDesc[4];
     int texIndex = m_backbuffer_is_8bit || true ? backbuffer_index : 3;
+#if defined(PRAGMATA)
+    // After a display rebuild: a new buffer can sit at an old address, so the address test below is not enough.
+    // The slots are kept, so refreshing does not use up more views.
+    if (pragmata_reset::on_backbuffer(backbuffer_index, backbuffer.Get(), texDesc[backbuffer_index].pTexture,
+            pragmatavr::HudTuning::get().tune()->fix_reset_links)) {
+        texDesc[backbuffer_index].pTexture = nullptr;
+    }
+    pragmata_reset::trace(backbuffer_index, nEye == EyeLeft, vr->is_using_any_afw(), (uint32_t)frame_count);
+#endif
     if (texDesc[texIndex].pTexture != eye_texture.Get()) {
         texDesc[texIndex].pTexture = eye_texture.Get();
         texDesc[texIndex].initialState = D3D12_RESOURCE_STATE_PRESENT;
@@ -2359,6 +2372,11 @@ void D3D12Component::on_post_present(VR* vr) {
 
 void D3D12Component::on_reset(VR* vr) {
     auto runtime = vr->get_runtime();
+
+#if defined(PRAGMATA)
+    pragmata_reset::on_reset(vr->d3d12Renderer != nullptr ? vr->d3d12Renderer->GetDevice() : nullptr,
+        vr->d3d12Renderer != nullptr ? vr->d3d12Renderer->GetCommandQueue() : nullptr, pragmatavr::HudTuning::get().tune()->fix_reset_links);
+#endif
 
     for (auto& ctx : m_openvr.left_eye_tex) {
         ctx.reset();

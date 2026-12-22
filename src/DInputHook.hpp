@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -19,6 +20,11 @@ public:
     void ignore_input() {
         m_is_ignoring_input = true;
     }
+
+    // PragmataVR 1.3: when this returns true the game's keyboard reads (256-byte GetDeviceState) come back all keys up.
+    static inline bool (*s_block_keys)() = nullptr;
+    static inline std::atomic<uint64_t> s_keyboard_reads{0};
+    static inline std::atomic<uint32_t> s_keyboard_hidden{0};
 
     void acknowledge_input() {
         m_is_ignoring_input = false;

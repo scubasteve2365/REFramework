@@ -50,6 +50,7 @@ VRRuntime::Error OpenXR::synchronize_frame() {
 #endif
     auto result = xrWaitFrame(this->session, &frame_wait_info, &this->frame_state);
 #if defined(PRAGMATA)
+    pragmatavr::speed::on_xr_wait(result == XR_SUCCESS ? (int64_t)this->frame_state.predictedDisplayPeriod : 0); // 1.3
     if (pragmatavr::perf::g_enabled.load(std::memory_order_relaxed)) {
         pragmatavr::perf::Stats::get().xr_wait(pragmatavr::perf::now_ns() - pragmata_wait_t0,
             result == XR_SUCCESS ? (int64_t)this->frame_state.predictedDisplayPeriod : 0);
@@ -445,6 +446,26 @@ VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
         this->eyes[i] = Matrix4x4f{*(glm::quat*)&pose.orientation};
         this->eyes[i][3] = Vector4f{*(Vector3f*)&pose.position, 1.0f};
     }
+
+#if defined(PRAGMATA)
+    // PragmataVR 1.3, developer switch, off unless set: PRAGMATAVR_EYES_SAME=1 in the game's environment renders both eyes from the left eye's
+    // pose and projection, so any left/right difference in a snapshot is an effect that shades the eyes differently
+    // (reference 2.1 STANDARDS.md "Find the game settings that shade the eyes differently"). Same as SF6VR's eyes_same.
+    {
+        static const bool eyes_same = []() {
+            char v[8]{};
+            const bool on = GetEnvironmentVariableA("PRAGMATAVR_EYES_SAME", v, sizeof(v)) > 0 && v[0] == '1';
+            if (on) spdlog::info("[PragmataVR] Developer switch: both eyes from the left eye's pose and projection");
+            return on;
+        }();
+        if (eyes_same) {
+            this->projections[1] = this->projections[0];
+            this->afw_projections[1] = this->afw_projections[0];
+            this->foveated_projections[1] = this->foveated_projections[0];
+            this->eyes[1] = this->eyes[0];
+        }
+    }
+#endif
 
 #if defined(PRAGMATA)
     // PragmataVR Build 37: log the runtime and each eye's field of view and offset (once, and again if they change),

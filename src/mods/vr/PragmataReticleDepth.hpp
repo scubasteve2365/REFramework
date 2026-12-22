@@ -63,8 +63,9 @@ inline void tick() {
     const float axis_len = std::sqrt(1.0f + tx * tx + ty * ty); // ray length per metre along the reticle's axis
 
     // Fixed mode: the reticle sits on the game camera's own aim (the layer is placed on the game camera's axis).
-    // Follows Head: the reticle is in view space, so the aim is where the headset looks (the camera with the HMD pose).
-    const Matrix4x4f cam = tune->head_locked ? vr->get_last_render_matrix() : vr->get_original_camera_matrix();
+    // Follows Head, or Head aim on: the reticle is in view space, so the aim is where the headset looks (the camera with
+    // the HMD pose).
+    const Matrix4x4f cam = pragmatavr::reticle_follows_head(*tune) ? vr->get_last_render_matrix() : vr->get_original_camera_matrix();
     const Vector3f origin{cam[3]};
     const Vector3f dir = glm::normalize(Vector3f{glm::mat3{cam} * glm::normalize(Vector3f{tx, ty, -1.0f})});
     if (!std::isfinite(dir.x) || !std::isfinite(origin.x)) {

@@ -106,6 +106,15 @@ HRESULT DInputHook::get_device_state_internal(IDirectInputDevice* device, DWORD 
         g_framework->on_direct_input_keys(*(std::array<uint8_t, 256>*)data);
     }
 
+    // PragmataVR 1.3: mod menu open: the game sees no keys held.
+    if (size == 256) {
+        s_keyboard_reads.fetch_add(1, std::memory_order_relaxed);
+        if (res == DI_OK && data != nullptr && s_block_keys != nullptr && s_block_keys()) {
+            memset(data, 0, 256);
+            s_keyboard_hidden.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     return res;
 }
 

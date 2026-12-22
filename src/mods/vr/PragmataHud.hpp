@@ -19,7 +19,8 @@
 //            change it, RB held = big steps, A or B = done), flip the highlighted INV box, toggle or run an action.
 //            B = stop editing, or close. The game does not see the pad while the menu is open
 //            (if it reads the pad through XInput, see pragmata_xinput_get_state in VR.cpp).
-//   Keyboard: F1 open/close, arrows, Shift = big steps, Enter = A, Backspace = B.
+//   Keyboard: F1 open/close, arrows, Shift = big steps, Enter = A, Backspace or Esc = B. 1.3: the game gets no keys
+//   while the menu is open, nor after it closes until every key is up (VR::on_message).
 // Pause = snapshot of both eye images. No other hotkeys.
 //
 // Menu drawing (Build 9): VR::on_frame draws the menu as one ImGui window (ImGui frames render into
@@ -335,6 +336,11 @@ struct HudTune {
     float reticle_depth_min{1.0f};  // depths closer than this (m from the game camera) are ignored
     float reticle_depth_max{100.0f}; // the furthest the reticle is shown (m)
     float reticle_depth_smooth{0.06f}; // smoothing time constant (s); 0 = none
+    // Build 131: Head aim (from Dan-Danan's community script). While on, the player's aimed shots go where the head
+    // looks: reframework\autorun\pragmata_head_aim_probe.lua reads this through vrmod:is_head_aim_enabled() and does
+    // nothing while it is off. The gun reticle then follows the head (reticle_follows_head).
+    bool head_aim{false};
+    float debug_head_yaw{0.0f}; // Build 131, test switch (ini, written only when not 0): turns the head pose by this many degrees
     // Build 61: the subtitle GUI (ini subtitle_gui) and whether it is pinned to its monitor anchor while the HUD panels
     // are on (the game otherwise places walk-and-talk subtitles next to the speaker, outside their capture area).
     std::string subtitle_gui{"ui2010Gui"};
@@ -348,6 +354,9 @@ struct HudTune {
     // Build 67: 1 = render NATIVE (no AFW) while a subtitle line shows over a window or menu that reaches the subtitles'
     // band (they are then drawn in the eyes, where AFW would double them), whatever Native in menus says.
     bool subtitle_menu_native{false};
+    // After a display rebuild (controller connected or gone): 0 = as before, 1 = finish the GPU work and refresh every back
+    // buffer link, 2 = 1, and a mode switch waits until the rebuild is done. See PragmataResetLinks.hpp.
+    int fix_reset_links{1};
     // Build 61: item pickups area: 0 = automatic (the big area only while a replicator list is open), 1 = always the big
     // area (Builds 58-60), 2 = always the field area.
     int items_area{0};
@@ -385,8 +394,9 @@ struct HudTune {
     int layout_mode{0};
     // width (degrees), distance (m), left/right (deg), up/down (deg). v0.9.0: Quest 3 tuning. Build 61: [4] = reticle distance (m),
     // 1.0 = where REFramework's own 2D UI sheet showed it (VR_2DUIDistance).
-    std::array<float, 7> screen{100.0f, 2.5f, 0.0f, 0.0f, 3.0f, 1.0f, 0.5f}; // Build 62: reticle 3.0 m (was 1.0). Build 67: world scale 1.0. Build 69: reticle depth scale 0.5
-    std::array<bool, 7> screen_invert{};
+    std::array<float, 8> screen{100.0f, 2.5f, 0.0f, 0.0f, 3.0f, 1.0f, 0.5f, 0.0f}; // 1.3: resolution 0 = not set yet (REFramework's value is taken)
+    // Build 62: reticle 3.0 m (was 1.0). Build 67: world scale 1.0. Build 69: reticle depth scale 0.5
+    std::array<bool, 8> screen_invert{};
 
     // Build 35: PERFORMANCE section. These drive REFramework's own settings (VR::on_present applies them), so the
     // values in re2_fw_config.txt for them no longer matter.
@@ -525,7 +535,7 @@ inline const GroupTune& active_group(const HudTune& t, int g) {
 // The hacking circle lock protects its 3D values only.
 // Build 69: the reticle mode in effect (Depth-based without the AFW render mode acts as ORIGINAL), the layer and depth
 // switches the rest of the code uses, and the next mode for the menu's A button.
-inline int reticle_mode(const HudTune& t) {
+inline int reticle_mode_saved(const HudTune& t) {
     if (!t.reticle_new) {
         return ReticleModeOriginal;
     }
@@ -533,6 +543,56 @@ inline int reticle_mode(const HudTune& t) {
         return t.render_afw ? ReticleModeDepth : ReticleModeOriginal;
     }
     return ReticleModeNew;
+}
+// Build 132: what the head aim script last reported (vrmod:set_head_aim_state, once per frame while Head aim is on). A report
+// counts for one second, so with no script, or one that died, the reticle stays on the game camera's aim.
+enum HeadAimState : int {
+    HeadAimCamera = 0,  // no weapon known, or its shots do not follow the head
+    HeadAimHead = 1,    // aiming, and the held weapon's shots go where the head looks
+    HeadAimStopped = 2, // the script stopped itself after an error
+    HeadAimReady = 3,   // Build 133: such a weapon is held, but the player is not aiming (shots follow the camera)
+    HeadAimNoReport = 4,
+};
+inline std::atomic<int> g_head_aim_state{HeadAimNoReport};
+inline std::atomic<int64_t> g_head_aim_ms{0};
+inline int64_t head_aim_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline void head_aim_report(int state) {
+    state = std::clamp(state, (int)HeadAimCamera, (int)HeadAimReady);
+    g_head_aim_ms.store(head_aim_now_ms(), std::memory_order_relaxed);
+    if (g_head_aim_state.exchange(state, std::memory_order_relaxed) != state) {
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 200) {
+            spdlog::info("[PragmataVR] Head aim: reticle on {}", state == HeadAimHead ? "the head" :
+                (state == HeadAimStopped ? "the game camera's aim (the script stopped)" :
+                (state == HeadAimReady ? "the game camera's aim (not aiming)" : "the game camera's aim")));
+        }
+    }
+}
+inline int head_aim_state() {
+    return head_aim_now_ms() - g_head_aim_ms.load(std::memory_order_relaxed) > 1000 ? (int)HeadAimNoReport
+                                                                               : g_head_aim_state.load(std::memory_order_relaxed);
+}
+inline bool head_aim_active(const HudTune& t) {
+    return t.head_aim && head_aim_state() == HeadAimHead;
+}
+// Build 133: the reticle's own layer stays on for as long as a covered weapon is held, aiming or not. So starting to aim
+// only moves the reticle: it is not taken from the game's picture to the layer at that moment.
+inline bool head_aim_layer(const HudTune& t) {
+    const int state = head_aim_state();
+    return t.head_aim && (state == HeadAimHead || state == HeadAimReady);
+}
+// Build 131: Head aim needs the reticle on its own layer (that is what can follow the head), so ORIGINAL acts as NEW while
+// Head aim is on and covers the held weapon. The saved setting is not changed.
+inline int reticle_mode(const HudTune& t) {
+    const int m = reticle_mode_saved(t);
+    return m == ReticleModeOriginal && head_aim_layer(t) ? ReticleModeNew : m;
+}
+// Build 131: true = the gun reticle sits in view space, on the head's own direction (HUD = Follows Head, or Head aim on
+// and aiming with a weapon it covers); false = on the game camera's aim. Used by the reticle layer and by the depth ray.
+inline bool reticle_follows_head(const HudTune& t) {
+    return t.head_locked || head_aim_active(t);
 }
 inline bool reticle_layer_on(const HudTune& t) {
     return reticle_mode(t) != ReticleModeOriginal;
@@ -547,7 +607,7 @@ inline bool picture_steady(const HudTune& t) {
     return g_runtime_vd.load(std::memory_order_relaxed) == 1;
 }
 inline int reticle_mode_next(const HudTune& t) {
-    switch (reticle_mode(t)) {
+    switch (reticle_mode_saved(t)) { // Build 131: the saved mode, not the one Head aim puts in effect
     case ReticleModeOriginal: return ReticleModeNew;
     case ReticleModeNew: return t.render_afw ? ReticleModeDepth : ReticleModeOriginal;
     default: return ReticleModeOriginal;
@@ -741,13 +801,14 @@ enum ScreenField : int {
     ScreenReticleDist = 4, // Build 61
     ScreenWorldScale = 5,  // Build 67: eye distance and head movement multiplier (above 1 the world looks smaller)
     ScreenReticleDepthScale = 6, // Build 69 (PR #1, hookmanuk): reticle size with depth (Depth-based): 0 = same size at any depth, 1 = twice perspective
+    ScreenResolution = 7, // 1.3: eye image size in percent of what OpenXR recommends (each side), next launch. 0 = take REFramework's value
 };
-inline constexpr int SCREEN_FIELDS = 7;
-inline constexpr std::array<const char*, SCREEN_FIELDS> SCREEN_KEYS{"width", "distance", "yaw", "pitch", "reticle_distance", "world_scale", "reticle_depth_scale"};
-inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_MIN{20.0f, 0.5f, -60.0f, -45.0f, 0.3f, 0.25f, 0.0f};
-inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_MAX{140.0f, 10.0f, 60.0f, 45.0f, 20.0f, 10.0f, 1.0f};
-inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_STEP{2.0f, 0.1f, 1.0f, 1.0f, 0.1f, 0.05f, 0.1f};
-inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_STEP_BIG{10.0f, 0.5f, 5.0f, 5.0f, 0.5f, 0.25f, 0.5f};
+inline constexpr int SCREEN_FIELDS = 8;
+inline constexpr std::array<const char*, SCREEN_FIELDS> SCREEN_KEYS{"width", "distance", "yaw", "pitch", "reticle_distance", "world_scale", "reticle_depth_scale", "resolution"};
+inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_MIN{20.0f, 0.5f, -60.0f, -45.0f, 0.3f, 0.25f, 0.0f, 50.0f};
+inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_MAX{140.0f, 10.0f, 60.0f, 45.0f, 20.0f, 10.0f, 1.0f, 200.0f};
+inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_STEP{2.0f, 0.1f, 1.0f, 1.0f, 0.1f, 0.05f, 0.1f, 5.0f};
+inline constexpr std::array<float, SCREEN_FIELDS> SCREEN_STEP_BIG{10.0f, 0.5f, 5.0f, 5.0f, 0.5f, 0.25f, 0.5f, 25.0f};
 
 // Build 40: enemy health bars (ui3200Gui, boss ui3210Gui). With the headset projection they land a fixed amount left of
 // and above the enemy (Quest 3 test); these move them back, in canvas pixels (y positive = down). Headset projection only.
@@ -834,6 +895,9 @@ enum MenuAction : int {
     ActionReloadTextures,       // Build 62 (developer test)
     ActionToggleMaxDetail,      // Build 68
     ActionTogglePicture,        // 1.1
+    ActionLoadBaseline,         // 1.3
+    ActionLoadPerformance,      // 1.3
+    ActionToggleHeadAim,        // Build 131
 };
 
 class HudTuning {
@@ -860,6 +924,22 @@ public:
     // Called once per presented frame. Edge-triggered, no key repeat, only while the game has focus.
     void poll_keys() {
         poll_snapshot_series();
+
+        // 1.3: after the menu closes, keys reach the game again only once every key is up.
+        if (m_kb_hold_after_close.load() && !menu_open.load()) {
+            bool any_down = false;
+            for (int vk = 0x08; vk <= 0xFE && !any_down; ++vk) {
+                if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2) {
+                    continue;
+                }
+                any_down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            }
+            if (!any_down) {
+                m_kb_hold_after_close = false;
+                spdlog::info("[PragmataVR] KEYS menu session: the game was kept from {} key messages and {} raw key presses; keys go to the game again",
+                    m_kb_blocked_msgs.exchange(0), m_kb_blocked_raw.exchange(0));
+            }
+        }
 
         DWORD fg_pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
@@ -923,15 +1003,17 @@ public:
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    // 1.3: a second pad source for the menu (the DualSense reader in PragmataDualSense.hpp). XInput button bits.
+    using ExtraPadFn = bool (*)(WORD& buttons, uint8_t& lt, uint8_t& rt, float& lx, float& ly);
+    std::atomic<ExtraPadFn> extra_pad{nullptr};
+    std::atomic<bool> pad_is_ps{false}; // 1.3: the last pad used was a DualSense: the menu shows PlayStation names
+
     void poll_pad() {
         auto get_state = xinput_get_state.load();
-        if (get_state == nullptr) {
-            return;
-        }
 
         XINPUT_STATE st{};
         bool have = false;
-        for (DWORD i = 0; i < 4; ++i) {
+        for (DWORD i = 0; get_state != nullptr && i < 4; ++i) {
             if (get_state(i, &st) == ERROR_SUCCESS) {
                 have = true;
                 break;
@@ -941,10 +1023,32 @@ public:
         WORD buttons = 0;
         float lx = 0.0f;
         float ly = 0.0f;
+        uint8_t ltv = 0;
+        uint8_t rtv = 0;
         if (have) {
             buttons = st.Gamepad.wButtons;
             lx = st.Gamepad.sThumbLX / 32767.0f;
             ly = st.Gamepad.sThumbLY / 32767.0f;
+            ltv = st.Gamepad.bLeftTrigger;
+            rtv = st.Gamepad.bRightTrigger;
+        }
+        {
+            // 1.3: DualSense. Merged with the Xbox pad; whichever was pressed last sets the button names.
+            WORD db = 0;
+            uint8_t dlt = 0, drt = 0;
+            float dlx = 0.0f, dly = 0.0f;
+            const auto extra = extra_pad.load();
+            if (extra != nullptr && extra(db, dlt, drt, dlx, dly)) {
+                const WORD xbox = buttons;
+                buttons |= db;
+                ltv = (std::max)(ltv, dlt);
+                rtv = (std::max)(rtv, drt);
+                if (std::fabs(dlx) > std::fabs(lx)) lx = dlx;
+                if (std::fabs(dly) > std::fabs(ly)) ly = dly;
+                if (db != 0 && xbox == 0) pad_is_ps = true;
+                have = true;
+            }
+            if (buttons != 0 && (buttons & ~db) != 0 && db == 0) pad_is_ps = false;
         }
 
         const WORD prev = m_pad_prev;
@@ -1005,8 +1109,8 @@ public:
         const bool big = (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
 
         // Build 36: LT / RT switch tabs (edge-triggered, past half pull).
-        const bool lt = have && st.Gamepad.bLeftTrigger > 128;
-        const bool rt = have && st.Gamepad.bRightTrigger > 128;
+        const bool lt = have && ltv > 128;
+        const bool rt = have && rtv > 128;
         const bool lt_new = lt && !m_lt_prev;
         const bool rt_new = rt && !m_rt_prev;
         m_lt_prev = lt;
@@ -1032,6 +1136,11 @@ public:
     enum ReloadState : int { ReloadIdle = 0, ReloadSent = 1, ReloadDone = 2, ReloadFailed = 3 };
     std::atomic<int> reload_textures_state{ReloadIdle};
     std::atomic<int64_t> reload_textures_ms{0};
+    std::atomic<int> settings_request{0}; // 1.3: 1 = Load VR baseline settings, 2 = Load best VR performance (VR.cpp runs it)
+    std::atomic<int> settings_confirm_action{0}; // 1.3: the button pressed once, waiting for the second press
+    std::atomic<int64_t> settings_confirm_until{0};
+    std::atomic<int> settings_result{0}; // 1.3: 1 done, 2 some settings failed
+    std::atomic<int64_t> settings_result_ms{0};
     std::atomic<bool> view_recenter_requested{false}; // Build 40: VR::on_present recenters the view (rotation and standing origin)
     std::atomic<int> companion_generation{0}; // bumped when the companion mode changes (re-logs their setup)
     std::atomic<bool> recenter_if_far{false};
@@ -1155,6 +1264,7 @@ public:
         case ScreenReticleDist: return fmt::format("{:.1f} m", t.screen[4]);
         case ScreenWorldScale: return fmt::format("{:.2f}x", t.screen[5]);
         case ScreenReticleDepthScale: return fmt::format("{:.1f}", t.screen[6]);
+        case ScreenResolution: return fmt::format("{:.0f}%", t.screen[7] > 0.0f ? t.screen[7] : 100.0f);
         default: return {};
         }
     }
@@ -1171,7 +1281,7 @@ public:
     }
 
 private:
-    static constexpr std::array<int, 10> KEYS{VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_PAUSE, VK_PRIOR, VK_NEXT};
+    static constexpr std::array<int, 11> KEYS{VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_PAUSE, VK_PRIOR, VK_NEXT, VK_ESCAPE};
 
     HudTuning() {
         m_tune = std::make_shared<HudTune>();
@@ -1275,6 +1385,12 @@ private:
             "A = Auto (Steady on Virtual Desktop, Panel elsewhere), Steady (HUD and menu drawn into the view) or Panel (own layers)");
         add_row(MenuRow::Kind::Action, -1, -1, ActionRecenterView, "Recenter",
             "A = recenter everything where you are now: the game view (like SteamVR or Quest recenter), the HUD and this menu");
+        add_row(MenuRow::Kind::Value, GROUP_SCREEN, ScreenResolution, ActionNone, "Resolution",
+            "A = edit. Eye image size, 100% = what your headset asks for. Used from the next launch"); // 1.3
+        add_row(MenuRow::Kind::Action, -1, -1, ActionLoadBaseline, "Load VR baseline settings",
+            "A twice = game settings back to the mod's VR start: VSync off, frame rate Variable, frame generation off, motion blur, lens distortion and dynamic resolution off"); // 1.3
+        add_row(MenuRow::Kind::Action, -1, -1, ActionLoadPerformance, "Load best VR performance",
+            "A twice = game settings for the highest VR frame rate: ray tracing off, lower meshes, shadows, lights, effects, hair and GI, SSR and contact shadows off, DLSS Quality on NVIDIA"); // 1.3
         column = 1;
         add_header("FIXED HUD", "FIXED MODE");
         add_row(MenuRow::Kind::Value, GROUP_SCREEN, ScreenDistance, ActionNone, "HUD distance",
@@ -1326,6 +1442,8 @@ private:
             "A = edit. Above 1.00 the world looks smaller (wider eye distance). High values can show AFW artifacts");
         column = 1;
         add_header("RETICLE", "WORK IN PROGRESS");
+        add_row(MenuRow::Kind::Toggle, -1, -1, ActionToggleHeadAim, "Head aim",
+            "A = On: while you hold aim, your shots go where you look, and the reticle follows your head (not with weapons that fire along the barrel). Off: normal aiming"); // Build 131
         add_row(MenuRow::Kind::Toggle, -1, -1, ActionToggleReticleMode, "Reticle",
             "A = cycle Original (as the game draws it), New (own layer at Distance: no AFW doubling) and Depth-based (own layer at the depth you aim at; AFW only)");
         // Build 60: the reticle stays where the gun points.
@@ -1439,6 +1557,16 @@ public:
     }
 
     // 1.0.1: REFramework's Decoupled Camera Pitch was changed in REFramework's own menu: keep it in the ini.
+    // 1.3: one HUD screen value from outside the menu (Resolution taken over from REFramework's setting).
+    void set_screen_value(int field, float value) {
+        auto t = copy_current();
+        if (field < 0 || field >= SCREEN_FIELDS || t->screen[field] == value) {
+            return;
+        }
+        t->screen[field] = value;
+        commit(t);
+    }
+
     void set_decoupled_pitch(bool on) {
         auto t = copy_current();
         if (t->decoupled_pitch == (on ? 1 : 0)) {
@@ -1556,6 +1684,11 @@ private:
         s += fmt::format("reticle_depth_min={:.2f}\n", t.reticle_depth_min);
         s += fmt::format("reticle_depth_max={:.1f}\n", t.reticle_depth_max);
         s += fmt::format("reticle_depth_smooth={:.3f}\n", t.reticle_depth_smooth);
+        s += "# head_aim: 1 = while you hold aim, shots go where you look and the reticle follows your head (Build 131).\n";
+        s += fmt::format("head_aim={}\n", t.head_aim ? 1 : 0);
+        if (t.debug_head_yaw != 0.0f) {
+            s += fmt::format("debug_head_yaw={:.2f}\n", t.debug_head_yaw); // test switch
+        }
         s += "# subtitle_gui: the GUI that draws the subtitles (Build 61; none = subtitles not moved to a panel).\n";
         s += "# subtitle_pin: 1 = subtitles held at their screen spot while shown on their panel (not next to the speaker).\n";
         s += fmt::format("subtitle_gui={}\n", t.subtitle_gui.empty() ? std::string{"none"} : t.subtitle_gui);
@@ -1575,6 +1708,9 @@ private:
         s += "#   2 = always the small field area (Build 61).\n";
         s += fmt::format("items_area={}\n", t.items_area);
         s += fmt::format("menu_native={}\n", t.menu_native ? 1 : 0);
+        s += "# fix_reset_links: after a controller connects or leaves. 0 = off, 1 = refresh every screen buffer link,\n";
+        s += "#   2 = 1, and a render mode switch waits until the display is rebuilt.\n";
+        s += fmt::format("fix_reset_links={}\n", t.fix_reset_links);
         s += fmt::format("hud_fixed={}\n", t.hud_fixed ? 1 : 0);
         s += fmt::format("lock_invert={}\n", t.lock_invert ? 1 : 0);
         s += fmt::format("hide_ghost={}\n", t.hide_ghost ? 1 : 0);
@@ -1795,6 +1931,7 @@ private:
                 else if (key == "collapsed") t->collapsed = (uint32_t)std::max(0.0f, val);
                 else if (key == "show_boxes") t->show_boxes = val != 0.0f;
                 else if (key == "menu_native") t->menu_native = val != 0.0f;
+                else if (key == "fix_reset_links") t->fix_reset_links = std::clamp((int)std::lround(val), 0, 2);
                 else if (key == "hide_low_health") t->hide_low_health = val != 0.0f;
                 else if (key == "sharp_textures") t->sharp_textures = val != 0.0f;
                 else if (key == "max_detail") t->max_detail = val != 0.0f;
@@ -1804,6 +1941,8 @@ private:
                 else if (key == "reticle_depth_min") t->reticle_depth_min = std::clamp(val, 0.0f, 20.0f);
                 else if (key == "reticle_depth_max") t->reticle_depth_max = std::clamp(val, 2.0f, 1000.0f);
                 else if (key == "reticle_depth_smooth") t->reticle_depth_smooth = std::clamp(val, 0.0f, 1.0f);
+                else if (key == "head_aim") t->head_aim = val != 0.0f;
+                else if (key == "debug_head_yaw") t->debug_head_yaw = std::isfinite(val) ? std::clamp(val, -180.0f, 180.0f) : 0.0f;
                 else if (key == "subtitle_pin") t->subtitle_pin = val != 0.0f;
                 else if (key == "subtitles_new") t->subtitles_new = val != 0.0f;
                 else if (key == "picture") t->picture = std::clamp((int)std::lround(val), 0, 2);
@@ -2081,7 +2220,48 @@ private:
 
     void block_pad_briefly() {
         m_block_pad_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+        m_kb_hold_after_close = true; // 1.3: keys stay away from the game until every key is up
     }
+
+public:
+    // 1.3: while the menu is open, and after it closes until every key is released, the game's window gets no key
+    // presses (WM_KEYDOWN, WM_CHAR, raw keyboard input). Key releases always pass, so nothing held before opening
+    // sticks. Called from VR::on_message; false = the game does not see the message.
+    bool should_block_keys() const {
+        return menu_open.load() || m_kb_hold_after_close.load();
+    }
+
+    bool filter_window_message(UINT msg, WPARAM w, LPARAM l) {
+        if (!should_block_keys()) {
+            return true;
+        }
+        switch (msg) {
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_DEADCHAR:
+        case WM_SYSDEADCHAR:
+            ++m_kb_blocked_msgs;
+            return false;
+        case WM_INPUT: {
+            RAWINPUT raw{};
+            UINT size = sizeof(raw);
+            if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) {
+                return true;
+            }
+            if (raw.header.dwType == RIM_TYPEKEYBOARD && (raw.data.keyboard.Flags & RI_KEY_BREAK) == 0) {
+                ++m_kb_blocked_raw;
+                return false;
+            }
+            return true;
+        }
+        default:
+            return true;
+        }
+    }
+
+private:
 
     void request_snapshot() {
         if (snapshot_frames_left.load() > 0) {
@@ -2166,6 +2346,7 @@ private:
 
         switch (vk) {
         case VK_BACK:
+        case VK_ESCAPE: // 1.3: Esc works like Backspace
             if (editing) {
                 menu_editing = false; // B: stop editing, back to navigation
                 play_click(true);
@@ -2338,6 +2519,14 @@ private:
                     commit(t);
                     spdlog::info("[PragmataVR] Menu: reticle {}", next == ReticleModeDepth ? "depth-based" : (next == ReticleModeNew ? "new" : "original"));
                     play_click(true);
+                } else if (row.action == ActionToggleHeadAim) {
+                    t->head_aim = !t->head_aim;
+                    if (t->head_aim) {
+                        head_aim_report(HeadAimCamera); // Build 132: a second for the script's first report
+                    }
+                    commit(t);
+                    spdlog::info("[PragmataVR] Menu: head aim {}", t->head_aim ? "on" : "off");
+                    play_click(true);
                 } else if (row.action == ActionToggleMaxDetail) {
                     t->max_detail = !t->max_detail;
                     commit(t);
@@ -2479,8 +2668,10 @@ private:
                 } else if (row.action == ActionResetScreen) {
                     const auto inverts = t->screen_invert;
                     const float world_scale = t->screen[ScreenWorldScale]; // Build 67: not a HUD screen value
+                    const float resolution = t->screen[ScreenResolution]; // 1.3: not a HUD screen value either
                     t->screen = HudTune{}.screen;
                     t->screen[ScreenWorldScale] = world_scale;
+                    t->screen[ScreenResolution] = resolution;
                     t->screen_invert = inverts;
                     commit(t);
                     spdlog::info("[PragmataVR] Menu: reset HUD screen");
@@ -2497,6 +2688,18 @@ private:
                     t->enemy_bar[f0 + 1] = d[f0 + 1];
                     commit(t);
                     spdlog::info("[PragmataVR] Menu: reset {}", dmg ? "damage numbers" : "enemy health bars");
+                    play_click(true);
+                } else if (row.action == ActionLoadBaseline || row.action == ActionLoadPerformance) {
+                    // 1.3: first press arms, a second press within 5 s runs it (on the game thread, VR.cpp).
+                    const int64_t nowms = now_ms_steady();
+                    if (settings_confirm_action.load() == row.action && nowms < settings_confirm_until.load()) {
+                        settings_confirm_action = 0;
+                        settings_request = row.action == ActionLoadBaseline ? 1 : 2;
+                        spdlog::info("[PragmataVR] Menu: {} confirmed", row.action == ActionLoadBaseline ? "Load VR baseline settings" : "Load best VR performance");
+                    } else {
+                        settings_confirm_action = row.action;
+                        settings_confirm_until = nowms + 5000;
+                    }
                     play_click(true);
                 } else if (row.action == ActionRecenterView) {
                     view_recenter_requested = true;
@@ -2606,6 +2809,9 @@ private:
                 sdir = -sdir;
             }
             auto& v = t->screen[row.field];
+            if (row.field == ScreenResolution && v <= 0.0f) {
+                v = 100.0f; // 1.3
+            }
             const float nv = std::clamp(v + sdir * (shift ? SCREEN_STEP_BIG[row.field] : SCREEN_STEP[row.field]),
                 SCREEN_MIN[row.field], SCREEN_MAX[row.field]);
             const bool sok = nv != v;
@@ -2678,6 +2884,9 @@ private:
     bool m_loaded_once{false};
     std::unordered_map<size_t, bool> m_logged{};
     std::array<bool, KEYS.size()> m_key_down{};
+    std::atomic<bool> m_kb_hold_after_close{false}; // 1.3
+    std::atomic<uint32_t> m_kb_blocked_msgs{0};
+    std::atomic<uint32_t> m_kb_blocked_raw{0};
     std::array<std::chrono::steady_clock::time_point, KEYS.size()> m_last_press{};
     std::vector<MenuRow> m_rows{};
     bool m_lt_prev{false}; // Build 36: trigger state for tab switching

@@ -18,6 +18,10 @@
 
 #include "D3D12Hook.hpp"
 
+#if defined(PRAGMATA)
+#include "mods/vr/PragmataResetLinks.hpp"
+#endif
+
 static D3D12Hook* g_d3d12_hook = nullptr;
 thread_local bool g_inside_d3d12_hook = false;
 
@@ -654,6 +658,9 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
 
             if (result != S_OK) {
                 spdlog::error("Present failed: {:x}", (uint64_t)result);
+#if defined(PRAGMATA)
+                pragmata_reset::on_present_failed(d3d12->m_device);
+#endif
             }
 
             return result;
@@ -676,6 +683,9 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
 
         if (result != S_OK) {
             spdlog::error("Present failed: {:x}", (uint64_t)result);
+#if defined(PRAGMATA)
+            pragmata_reset::on_present_failed(d3d12->m_device);
+#endif
         }
     } else {
         d3d12->m_ignore_next_present = false;

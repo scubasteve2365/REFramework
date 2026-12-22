@@ -134,6 +134,8 @@ public:
     void on_application_entry(void* entry, const char* name, size_t hash) override;
 
     void on_draw_ui() override;
+    bool on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param) override; // 1.3: menu keeps keys from the game
+    void pragmata_speed_tick(); // 1.3: SPEED log line
     void on_device_reset() override;
 
     void on_config_load(const utility::Config& cfg) override;
@@ -728,6 +730,7 @@ private:
     const ModSlider::Ptr m_ui_scale_option{ ModSlider::create(generate_name("2DUIScale"), 1.0f, 100.0f, 12.0f) };
     const ModSlider::Ptr m_ui_distance_option{ ModSlider::create(generate_name("2DUIDistance"), 0.01f, 100.0f, 1.0f) };
     const ModSlider::Ptr m_world_ui_scale_option{ ModSlider::create(generate_name("WorldSpaceUIScale"), 1.0f, 100.0f, 15.0f) };
+    std::string m_resolution_hint{}; // 1.3: menu explanation for the Resolution row
     const ModSlider::Ptr m_resolution_scale{ ModSlider::create(generate_name("OpenXRResolutionScale"), 0.1f, 5.0f, 1.0f) };
 
     const ModToggle::Ptr m_force_fps_settings{ ModToggle::create(generate_name("ForceFPS"), true) };
